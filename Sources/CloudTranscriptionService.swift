@@ -31,7 +31,22 @@ class CloudTranscriptionService {
     /// in English letters. Measured on a code-switched sentence: "deadline / project /
     /// meeting" came back as "เด็ดไลน์ / พระเจ็ด / มีทิ้ง" without it, and correct with it,
     /// while the six pure-Thai test sentences came back identical either way.
-    private static let mixedLanguageCue = "ภาษาไทยปนคำอังกฤษ: email, website, design, LINE, Google, ไฟล์"
+    private static let cueHeading = "ภาษาไทยปนคำอังกฤษ"
+    private static let mixedLanguageCue = cueHeading + ": email, website, design, LINE, Google, ไฟล์"
+
+    /// On soft or short speech Whisper can write the prompt into the transcript as if it had
+    /// been said: 2 of 21 test takes opened with the heading. Dropping the heading stopped it
+    /// but kept half as many English words, so the cue stays and an echo gets a clean retry.
+    static func echoesPrompt(_ text: String) -> Bool {
+        text.contains("ภาษาไทยปน") || text.contains("email, website, design")
+    }
+
+    /// Only for when the clean retry fails: the rest of an echoed result may not be reliable.
+    static func withoutPromptEcho(_ text: String) -> String {
+        text.replacingOccurrences(of: mixedLanguageCue, with: "")
+            .replacingOccurrences(of: cueHeading, with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ":,").union(.whitespacesAndNewlines))
+    }
 
     private func vocabularyPrompt() -> String {
         recentLock.lock(); let recent = recentEnglish; recentLock.unlock()
@@ -248,10 +263,14 @@ class CloudTranscriptionService {
             let rate = Double(text.filter { !$0.isWhitespace }.count) / max(audio.voicedSeconds, 0.5)
             let minRate = audio.voicedSeconds >= 10 ? 6.0 : 4.0
             DebugLog.log(String(format: "📏 %.1f chars/s over %.1fs voiced", rate, audio.voicedSeconds))
-            if usePrompt, p.style == .openAI, rate < minRate, let self = self {
-                DebugLog.log(String(format: "↻ %.1f chars/s looks like skipped audio — retrying without prompt", rate))
+            let echoed = usePrompt && Self.echoesPrompt(text)
+            if usePrompt, p.style == .openAI, echoed || rate < minRate, let self = self {
+                DebugLog.log(echoed ? "↻ prompt echoed into the transcript — retrying without prompt"
+                                    : String(format: "↻ %.1f chars/s looks like skipped audio — retrying without prompt", rate))
                 self.send(audio: audio, language: language, usePrompt: false, retriesLeft: 0) { plain, failure in
-                    let best = [text, plain ?? ""].max { $0.count < $1.count } ?? text
+                    // An echo says the first pass misread the audio, so its longer text doesn't win.
+                    let best = echoed ? plain ?? Self.withoutPromptEcho(text)
+                                      : [text, plain ?? ""].max { $0.count < $1.count } ?? text
                     completion(best.isEmpty ? nil : best, best.isEmpty ? failure ?? Self.noWords : nil)
                 }
                 return
@@ -280,6 +299,12 @@ extension CloudTranscriptionService {
         precondition(kept([seg("ขอบคุณที่รับชมครับ ขอบคุณที่รับชมครับ", ratio: 3.73)]) == "", "Thai loop kept")
         precondition(kept([seg("Thank you for watching.", ratio: 2.6)]) == "", "English loop kept")
         precondition(kept([seg("โอเค", ratio: 1.0, noSpeech: 0.9, logprob: -1.5)]) == "", "no-speech rule lost")
-        print("✅ CloudTranscriptionService self-check passed (2 speech kept, 3 invented dropped)")
+        // Real echoes from Groq, and speech that only resembles them.
+        precondition(echoesPrompt("ภาษาไทยปนคำอังกฤษ ฝากเช็ค Deadline"), "heading echo missed")
+        precondition(echoesPrompt("email, website, design, LINE"), "word list echo missed")
+        precondition(!echoesPrompt("ฝากส่ง email เรื่อง website ให้หน่อย"), "normal speech read as an echo")
+        precondition(withoutPromptEcho("ภาษาไทยปนคำอังกฤษ: ฝากเช็คหน่อย") == "ฝากเช็คหน่อย", "heading not removed")
+        precondition(withoutPromptEcho(mixedLanguageCue) == "", "whole cue not removed")
+        print("✅ CloudTranscriptionService self-check passed (2 speech kept, 3 invented dropped, echoes caught)")
     }
 }
