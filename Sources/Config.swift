@@ -85,10 +85,18 @@ enum KeyStore {
     static func deepseekConfigured() -> Bool { deepseekKey() != nil }
 
     /// Called at app launch (background) to warm cache and avoid blocking main thread
+    /// Only for a key that isn't on file: this runs the user's whole ~/.zshrc.
     static func prewarm() {
         DispatchQueue.global(qos: .utility).async {
-            _ = ShellEnv.value(LLMSettings.current.envKey)   // current LLM provider key
-            _ = ShellEnv.value(STTSettings.current.envKey)   // current STT provider key
+            let llm = LLMSettings.current, stt = STTSettings.current
+            if !FileManager.default.fileExists(atPath: dir + "/llm_\(llm.id).key") { _ = ShellEnv.value(llm.envKey) }
+            if STTSettings.savedKeyFile(for: stt).isEmpty { _ = ShellEnv.value(stt.envKey) }
         }
+    }
+
+    /// Keys are written first and given 0600 a moment later; a private folder covers that gap.
+    static func lockFolder() {
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir)
     }
 }

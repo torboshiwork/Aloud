@@ -28,7 +28,9 @@ class DictationController: ObservableObject {
     @Published var useCorrection = UserDefaults.standard.object(forKey: "useCorrection") as? Bool ?? true {
         didSet { UserDefaults.standard.set(useCorrection, forKey: "useCorrection") }
     }
-    @Published var language = "th"
+    @Published var language = UserDefaults.standard.string(forKey: "language") ?? "th" {
+        didSet { UserDefaults.standard.set(language, forKey: "language") }
+    }
 
     let recorder = AudioRecorder()
     private let whisper = WhisperService()
@@ -104,6 +106,29 @@ class DictationController: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + tailSeconds, execute: tail)
     }
 
+    /// Drop the take being recorded. Takes already sent keep going: they were finished on purpose.
+    func cancel() {
+        guard recorder.isRecording else { return }
+        pendingTail?.cancel()
+        pendingTail = nil
+        stopping = false
+        recorder.cancelRecording()
+        isRecording = false
+        DebugLog.log("🚫 take cancelled")
+        notify(deferredNotice ?? .done("Cancelled"), status: "Cancelled")
+        deferredNotice = nil
+    }
+
+    /// Local Whisper isn't installed on most machines, and switching to it by accident would
+    /// fail every dictation after that.
+    func toggleCloud() {
+        if useCloudSTT && !whisper.isAvailable {
+            notify(.error("Local Whisper not installed"), status: "⚠️ Local Whisper not installed")
+        } else {
+            useCloudSTT.toggle()
+        }
+    }
+
     private func finishStop() {
         pendingTail = nil
         finishedTargets.append(target)
@@ -149,9 +174,11 @@ class DictationController: ObservableObject {
                 // An API failure is not silence — say which one it was, and keep the audio.
                 let failure = result == nil ? failure ?? CloudTranscriptionService.noWords
                                             : CloudTranscriptionService.noSpeech
-                let silent = failure == CloudTranscriptionService.noSpeech
+                let tooQuiet = failure == CloudTranscriptionService.tooQuiet
+                let silent = tooQuiet || failure == CloudTranscriptionService.noSpeech
                 if silent { try? FileManager.default.removeItem(at: url) } else { FailedTakes.keep(url) }
-                let why = silent ? "No speech detected" : "\(failure) · retry in menu"
+                let why = tooQuiet ? "Too quiet — speak closer to the mic"
+                    : silent ? "No speech detected" : "\(failure) · retry in menu"
                 DebugLog.log("⚠️ empty result → \(why)")
                 settle { self.notify(.error(why), status: "⚠️ " + why) }
                 return
@@ -213,10 +240,25 @@ class DictationController: ObservableObject {
     /// Sound/event tags the STT inserts — (เสียงลม) [applause] *laughs*.
     /// Only removes a bracketed group whose contents actually read as one of those: the old
     /// version stripped every bracket, so dictating "(สำคัญ)" silently lost the word.
-    private static let annotationWord = try! NSRegularExpression(
-        pattern: "เสียง|ดนตรี|หัวเราะ|ไอ|จาม|เงียบ|ปรบมือ|laugh|applaus|music|noise|silen|blank|"
-               + "inaudible|cough|sigh|sneez|wind|typing|breath|throat|static|beep|crosstalk",
-        options: [.caseInsensitive])
+    /// The whole group has to read as a tag: matching anywhere inside it lost "(AllInsight)"
+    /// to "sigh", "(Windows 11)" to "wind" and "(ไอเดียใหม่)" to "ไอ".
+    private static let thaiTag = try! NSRegularExpression(
+        pattern: "^(เสียง)?(ดนตรี|หัวเราะ|ไอ|จาม|เงียบ|ปรบมือ|ลม|เพลง|รบกวน|พื้นหลัง|พูดคุย|หายใจ|ฝน|รถ|นก)$")
+    private static let tagWords: Set<String> = [
+        "background", "soft", "loud", "gentle", "upbeat", "sound", "sounds", "of", "the", "audio",
+        "music", "noise", "silence", "silent", "blank", "blank_audio", "inaudible", "static",
+        "laugh", "laughs", "laughing", "laughter", "applause", "applauding", "cough", "coughs",
+        "coughing", "sigh", "sighs", "sighing", "sneeze", "sneezes", "sneezing", "wind", "typing",
+        "breath", "breathing", "breathes", "throat", "clearing", "clears", "beep", "beeps",
+        "beeping", "crosstalk",
+    ]
+
+    private static func isSoundTag(_ content: String) -> Bool {
+        let tag = content.trimmingCharacters(in: .whitespaces)
+        if thaiTag.firstMatch(in: tag, range: NSRange(tag.startIndex..., in: tag)) != nil { return true }
+        let words = tag.lowercased().split { !$0.isLetter && $0 != "_" }.map(String.init)
+        return !words.isEmpty && words.allSatisfy(tagWords.contains)
+    }
 
     private func stripSoundAnnotations(_ text: String) -> String {
         var result = text
@@ -237,8 +279,7 @@ class DictationController: ObservableObject {
                 guard let whole = Range(m.range, in: result),
                       let inner = Range(m.range(at: 1), in: result) else { continue }
                 let content = String(result[inner])
-                let isAnnotation = Self.annotationWord.firstMatch(
-                    in: content, range: NSRange(content.startIndex..., in: content)) != nil
+                let isAnnotation = Self.isSoundTag(content)
                 out += result[last..<whole.lowerBound]
                 if !isAnnotation { out += result[whole] }   // real speech — keep it
                 else { out += " " }
@@ -335,10 +376,13 @@ enum PasteOutcome { case pasted, noPermission, appChanged }
 enum Paster {
     private static var didPrompt = false
 
+    /// Stays on this Mac (no Universal Clipboard to a phone), and the transient marker asks
+    /// clipboard managers not to keep it: what someone dictates may be private.
     static func copy(_ text: String) {
         let pb = NSPasteboard.general
-        pb.clearContents()
+        pb.prepareForNewContents(with: .currentHostOnly)
         pb.setString(text, forType: .string)
+        pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
     }
 
     /// `target` is the app the take was meant for; nil pastes wherever the user is now.
@@ -389,11 +433,12 @@ enum Paster {
 // MARK: - Self-check
 // WHISPER_SELFCHECK=1 Aloud.app/Contents/MacOS/Aloud
 extension DictationController {
+    /// precondition, not assert: make_app.sh builds release, where assert compiles away.
     static func selfCheckAnnotations() {
         let c = DictationController()
         func eq(_ input: String, _ want: String, _ note: String) {
             let got = c.stripSoundAnnotations(input)
-            assert(got == want, "\(note): \(input) → '\(got)', wanted '\(want)'")
+            precondition(got == want, "\(note): \(input) → '\(got)', wanted '\(want)'")
         }
         // Removed: the STT's own sound tags.
         eq("(เสียงลม) สวัสดีครับ", "สวัสดีครับ", "thai sound tag")
@@ -405,7 +450,13 @@ extension DictationController {
         eq("ราคา (สำคัญ) มาก", "ราคา (สำคัญ) มาก", "real parenthetical")
         eq("ดูข้อ [3] ด้วย", "ดูข้อ [3] ด้วย", "real bracket")
         eq("ค่า (x + y) เท่าไหร่", "ค่า (x + y) เท่าไหร่", "real formula")
-        print("✅ stripSoundAnnotations self-check passed (4 tags removed, 3 real parentheticals kept)")
+        // Kept: words that merely contain a tag word.
+        eq("ใช้ (AllInsight) ดู", "ใช้ (AllInsight) ดู", "contains sigh")
+        eq("บน (Windows 11) นะ", "บน (Windows 11) นะ", "contains wind")
+        eq("มี (ไอเดียใหม่) ครับ", "มี (ไอเดียใหม่) ครับ", "contains ไอ")
+        eq("ฟัง (Apple Music) อยู่", "ฟัง (Apple Music) อยู่", "not only tag words")
+        eq("[background noise] สวัสดี", "สวัสดี", "two tag words")
+        print("✅ stripSoundAnnotations self-check passed (5 tags removed, 7 real parentheticals kept)")
     }
 
     /// precondition, not assert: make_app.sh builds release, where assert compiles away.

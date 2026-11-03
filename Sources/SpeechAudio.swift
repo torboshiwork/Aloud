@@ -19,6 +19,13 @@ enum SpeechAudio {
         let totalSeconds: Double
     }
 
+    enum Outcome {
+        case speech(Prepared)
+        case silence
+        /// Something was there, but too faint to send: Whisper invents text from that little.
+        case tooQuiet
+    }
+
     private static let rate = 16_000
     private static let frame = 320                       // 20 ms
     /// Quietest frame that can count as voice: −44 dBFS. A real dictation in the log peaks
@@ -26,21 +33,31 @@ enum SpeechAudio {
     private static let minVoiceRMS: Float = 0.006
     /// Less voice than this is a key click or a breath, not a word.
     private static let minVoicedSeconds = 0.25
+    /// Keeping audio is a lower bar than deciding a take holds speech: a voice that drops
+    /// mid-take sits under `minVoiceRMS`, and trimming to that bar cut a sentence 30 dB down
+    /// out of the take (62% of the words back; 90% at this bar, with a 0.001 noise floor).
+    /// 2× the floor was worse: at a 0.002 floor it sent amplified noise and got 24% back.
+    /// ponytail: pauses over fluctuating noise stay untrimmed. No invented text in that test;
+    /// raise softMultiple if takes with long pauses start pasting words nobody said.
+    private static let softRMS: Float = 0.002
+    private static let softMultiple: Float = 2.5
+    /// This much faint audio in a take with no clear voice reads as speaking too softly.
+    private static let minQuietSeconds = 0.5
     /// Audio kept on each side of voice. Soft onsets ("ส", "ฟ") sit under the threshold,
     /// so this is what keeps the first consonant; it also caps every pause at 2×pad.
     private static let padFrames = 15                    // 300 ms → pauses capped at 600 ms
 
-    /// nil = no speech in the take (or the file could not be read).
-    static func prepare(_ url: URL) -> Prepared? {
+    /// `.silence` also covers a file that could not be read.
+    static func prepare(_ url: URL) -> Outcome {
         guard let file = try? AVAudioFile(forReading: url),
               Int(file.fileFormat.sampleRate) == rate,
               let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat,
                                          frameCapacity: AVAudioFrameCount(file.length)),
               (try? file.read(into: buf)) != nil,
-              let ch = buf.floatChannelData?[0] else { return nil }
+              let ch = buf.floatChannelData?[0] else { return .silence }
         let n = Int(buf.frameLength)
         let frames = n / frame
-        guard frames > 0 else { return nil }
+        guard frames > 0 else { return .silence }
 
         var rms = [Float](repeating: 0, count: frames)
         for f in 0..<frames {
@@ -54,16 +71,19 @@ enum SpeechAudio {
         let voiced = rms.map { $0 > threshold }
         let voicedSeconds = Double(voiced.filter { $0 }.count * frame) / Double(rate)
         let totalSeconds = Double(n) / Double(rate)
+        let soft = max(softRMS, floor * softMultiple)
+        let audible = rms.map { $0 > soft }
 
         guard voicedSeconds >= minVoicedSeconds else {
-            DebugLog.log(String(format: "🔈 voiced %.2fs of %.2fs · floor %.4f — no speech",
-                                voicedSeconds, totalSeconds, floor))
-            return nil
+            let quietSeconds = Double(audible.filter { $0 }.count * frame) / Double(rate)
+            DebugLog.log(String(format: "🔈 voiced %.2fs of %.2fs · faint %.2fs · floor %.4f — not sent",
+                                voicedSeconds, totalSeconds, quietSeconds, floor))
+            return quietSeconds >= minQuietSeconds ? .tooQuiet : .silence
         }
 
-        // Keep a frame when voice is within padFrames of it.
+        // Keep a frame when anything audible is within padFrames of it.
         var keep = [Bool](repeating: false, count: frames)
-        for f in 0..<frames where voiced[f] {
+        for f in 0..<frames where audible[f] {
             for k in max(0, f - padFrames)...min(frames - 1, f + padFrames) { keep[k] = true }
         }
         // Quiet takes are brought up to a normal level. Measured: speech peaking at 0.05 with
@@ -85,8 +105,8 @@ enum SpeechAudio {
         }
         DebugLog.log(String(format: "🔈 voiced %.2fs of %.2fs · sent %.2fs · gain %.1f×",
                             voicedSeconds, totalSeconds, Double(pcm.count) / 32_000, gain))
-        return Prepared(wav: wavHeader(dataBytes: pcm.count) + pcm,
-                        voicedSeconds: voicedSeconds, totalSeconds: totalSeconds)
+        return .speech(Prepared(wav: wavHeader(dataBytes: pcm.count) + pcm,
+                                voicedSeconds: voicedSeconds, totalSeconds: totalSeconds))
     }
 
     private static func wavHeader(dataBytes: Int) -> Data {
@@ -98,5 +118,42 @@ enum SpeechAudio {
         u32(rate); u32(rate * 2); u16(2); u16(16)
         d.append(contentsOf: Array("data".utf8)); u32(dataBytes)
         return d
+    }
+}
+
+// MARK: - Self-check
+// WHISPER_SELFCHECK=1 Aloud.app/Contents/MacOS/Aloud
+extension SpeechAudio {
+    static func selfCheck() {
+        func take(_ parts: [(seconds: Double, level: Float)]) -> Outcome {
+            let fmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(rate),
+                                    channels: 1, interleaved: false)!
+            let samples = parts.flatMap { part in
+                (0..<Int(part.seconds * Double(rate))).map { i -> Int16 in
+                    // A tone at this RMS over a fixed noise floor, the same on every run.
+                    let tone = sin(Float(i) * 0.1) * part.level * 1.414
+                    let noise: Float = i % 2 == 0 ? 0.0005 : -0.0005
+                    return Int16((tone + noise) * 32767)
+                }
+            }
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("aloud_check_\(UUID()).wav")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(samples.count))!
+            samples.withUnsafeBufferPointer { buf.int16ChannelData![0].update(from: $0.baseAddress!, count: samples.count) }
+            buf.frameLength = AVAudioFrameCount(samples.count)
+            do {
+                let file = try AVAudioFile(forWriting: url, settings: fmt.settings,
+                                           commonFormat: .pcmFormatInt16, interleaved: false)
+                try file.write(from: buf)
+            } catch { preconditionFailure("could not write check audio: \(error)") }
+            return prepare(url)
+        }
+        if case .silence = take([(2, 0)]) {} else { preconditionFailure("room noise is not silence") }
+        if case .tooQuiet = take([(1, 0), (2, 0.003), (1, 0)]) {} else { preconditionFailure("faint voice not flagged") }
+        // A voice dropping 30 dB mid-take stays in, with a long silence around it still cut.
+        guard case .speech(let kept) = take([(2, 0.05), (2, 0.003), (4, 0)]) else { preconditionFailure("loud take refused") }
+        let sent = Double(kept.wav.count - 44) / 32_000
+        precondition(sent > 3.9 && sent < 5, "kept \(sent)s, wanted the 4 s of voice plus padding")
+        print("✅ SpeechAudio self-check passed (silence, too quiet, soft words kept, pause trimmed)")
     }
 }

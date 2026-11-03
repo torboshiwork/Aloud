@@ -88,6 +88,8 @@ class HotkeyManager {
     var onKeyDown: (() -> Void)?
     /// Called on deactivation (hold mode: stop recording; modifier-only: key released)
     var onKeyUp: (() -> Void)?
+    /// Esc: drop the take in progress.
+    var onCancel: (() -> Void)?
     /// Returns true while recording — lets toggle mode stop with a single tap (start still needs double-tap)
     var isActive: (() -> Bool)?
 
@@ -139,6 +141,10 @@ class HotkeyManager {
     }
 
     private func handleEvent(_ event: NSEvent) {
+        // ponytail: a global monitor can only watch, so the Esc also reaches the app in front.
+        if event.type == .keyDown, event.keyCode == UInt16(kVK_Escape), config.keyCode != UInt32(kVK_Escape) {
+            onCancel?()
+        }
         if config.isModifierOnly {
             handleModifierEvent(event)
         } else {

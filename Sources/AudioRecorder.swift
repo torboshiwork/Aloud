@@ -18,10 +18,11 @@ class AudioRecorder: ObservableObject {
     ///   180       → stays warm 3 min, then releases; a dictation after that clips again
     ///   0         → mic only on while recording; pre-roll disabled, old behaviour
     // Cold-starting AVAudioEngine measured 372ms, paid on every keypress before the first
-    // sample lands — that is the missing first word. Staying warm for a minute covers a
-    // run of consecutive dictations and still releases the mic when the desk is empty.
+    // sample lands — that is the missing first word. In the log a 60 s window left 35% of
+    // takes cold; 300 s leaves 22%, and past that each extra minute buys little. Audio stays
+    // in the 0.75 s ring in memory until a take starts, but the mic indicator stays on too.
     // 0 = release immediately (no pre-roll)  ·  .infinity = never release
-    private let warmIdleSeconds: TimeInterval = 60
+    private let warmIdleSeconds: TimeInterval = 300
 
     // Whisper requires 16kHz mono
     private let targetFormat = AVAudioFormat(
@@ -232,6 +233,21 @@ class AudioRecorder: ObservableObject {
         scheduleIdleStop()              // keep the mic warm so the *next* press has a pre-roll
     }
 
+    /// Ends the take without delivering it: nothing is transcribed and the audio is deleted.
+    func cancelRecording() {
+        lock.lock()
+        capturing = false
+        audioFile = nil
+        preRoll.removeAll(keepingCapacity: true)
+        lock.unlock()
+
+        isRecording = false
+        DispatchQueue.main.async { self.level = 0 }
+        if let url = tempFileURL { try? FileManager.default.removeItem(at: url) }
+        tempFileURL = nil
+        scheduleIdleStop()
+    }
+
     // MARK: - Audio thread
 
     private func processBuffer(_ buffer: AVAudioPCMBuffer) {
@@ -311,6 +327,7 @@ class AudioRecorder: ObservableObject {
 
 // MARK: - Self-check
 // Runs without a microphone: `WHISPER_SELFCHECK=1 Aloud.app/Contents/MacOS/Aloud`
+// precondition, not assert: make_app.sh builds release, where assert compiles away.
 // Guards the two things that would silently corrupt a recording: the ring keeping the
 // *newest* 0.75 s (not the oldest), and the pre-roll surviving the copy into the file.
 extension AudioRecorder {
@@ -328,18 +345,26 @@ extension AudioRecorder {
         for i in 0..<3 { r.appendPreRollLocked(chunk(i * 8_000, 8_000)) }
         let ring = r.preRoll
         r.lock.unlock()
-        assert(ring.count == 12_000, "ring should cap at 12 000, got \(ring.count)")
-        assert(ring.first == Int16(truncatingIfNeeded: 12_000), "ring kept the oldest samples, not the newest")
-        assert(ring.last == Int16(truncatingIfNeeded: 23_999), "ring lost the newest sample")
+        precondition(ring.count == 12_000, "ring should cap at 12 000, got \(ring.count)")
+        precondition(ring.first == Int16(truncatingIfNeeded: 12_000), "ring kept the oldest samples, not the newest")
+        precondition(ring.last == Int16(truncatingIfNeeded: 23_999), "ring lost the newest sample")
 
         // Round-trip into the buffer that gets written to the WAV.
         let buf = makeBuffer(from: ring, format: fmt)!
-        assert(buf.frameLength == 12_000, "frameLength not set")
-        assert(buf.int16ChannelData![0][0] == ring[0], "first sample corrupted")
-        assert(buf.int16ChannelData![0][11_999] == ring[11_999], "last sample corrupted")
+        precondition(buf.frameLength == 12_000, "frameLength not set")
+        precondition(buf.int16ChannelData![0][0] == ring[0], "first sample corrupted")
+        precondition(buf.int16ChannelData![0][11_999] == ring[11_999], "last sample corrupted")
 
         // Empty ring must not produce a zero-length buffer for the file writer.
-        assert(makeBuffer(from: [], format: fmt) == nil, "empty ring should yield nil, not an empty buffer")
+        precondition(makeBuffer(from: [], format: fmt) == nil, "empty ring should yield nil, not an empty buffer")
+
+        // A cancelled take leaves no audio behind and is never delivered.
+        let cancelled = FileManager.default.temporaryDirectory.appendingPathComponent("aloud_check_\(UUID()).wav")
+        FileManager.default.createFile(atPath: cancelled.path, contents: Data())
+        r.tempFileURL = cancelled
+        r.cancelRecording()
+        precondition(!FileManager.default.fileExists(atPath: cancelled.path), "cancel left the audio on disk")
+        precondition(r.recordedFileURL == nil, "cancel delivered the take")
 
         print("✅ AudioRecorder self-check passed (ring 12 000 frames = 750 ms, newest-first, round-trip clean)")
     }

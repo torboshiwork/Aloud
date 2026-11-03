@@ -4,7 +4,7 @@ macOS menu-bar dictation app (Swift) — กด Fn ค้างแล้วพ�
 
 Fork ของ [Gamezxz/WhisperApp](https://github.com/Gamezxz/WhisperApp) · rebrand เป็น "Aloud" ที่ v2.0.0
 
-## สถานะปัจจุบัน (v2.0.0)
+## สถานะปัจจุบัน
 
 - **ชื่อ:** Aloud · bundle `Aloud.app` · executable `Aloud` · SPM target `Aloud` · bundle ID `com.torboshi.aloud`
 - **ข้อมูลผู้ใช้:** `~/.aloud/` — key, `dictionary.txt`, `debug.log` (ทุกไฟล์ chmod 0600 โดยแอปเอง)
@@ -19,7 +19,10 @@ Fork ของ [Gamezxz/WhisperApp](https://github.com/Gamezxz/WhisperApp) · re
   เสียงพูดปกติได้ 2.18–2.46 เกณฑ์ 2.4 เคยทำท่อนกลางของเทคยาวหาย ตอนนี้ข้อความ non-ASCII เกินครึ่งใช้ 3.5 (v2.3.3)
 - **พูดซ้อนได้** (v2.4.0): `TakeQueue` วางข้อความตามลำดับที่พูด ทุก ticket ต้อง finish เสมอ ไม่งั้น take ถัดไปค้าง
 - **ถอดไม่สำเร็จ = เก็บเสียง** ที่ `~/.aloud/failed/` (ล่าสุด 5 ไฟล์, 24 ชม.) ส่วน "ไม่มีเสียงพูด" ลบทันที
-- **ไมค์:** เปิดค้าง 60 วิหลังพูดจบแล้วปล่อย (`warmIdleSeconds` ใน `AudioRecorder.swift`)
+- **ตัดเสียง 2 เกณฑ์** (`SpeechAudio.swift`): "มีเสียงพูดไหม" ใช้เกณฑ์สูง (กัน Whisper แต่งประโยค) ส่วน "เก็บเสียงไหนไว้" ใช้เกณฑ์ต่ำ (กันเสียงเบาหาย) อย่าลดเกณฑ์สูงลง
+- **เริ่มพร้อมเครื่อง:** `LoginItem` ใน `AppDelegate.swift` ใช้ `SMAppService` เปิดให้ครั้งเดียวตอนรันครั้งแรก แล้วเคารพที่ผู้ใช้เลือก
+- **self-check ใช้ `precondition` เท่านั้น** `assert` ถูกตัดทิ้งใน release build
+- **ไมค์:** เปิดค้าง 5 นาทีหลังพูดจบแล้วปล่อย (`warmIdleSeconds` ใน `AudioRecorder.swift`)
   cold start ของ AVAudioEngine วัดได้ 372ms ถ้าปล่อยทันทีคำแรกจะหาย
 - **Logo:** `assets/Aloud.icns` สร้างจาก `assets/Codex Image Sep 10, 2026, 02_27_31 AM.png` ด้วย sips + iconutil
 
@@ -33,8 +36,9 @@ Fork ของ [Gamezxz/WhisperApp](https://github.com/Gamezxz/WhisperApp) · re
 - `./run.sh` — build + เปิดแอป (dev loop)
 - `./make_app.sh` — build → sign → **ติดตั้งทับ `/Applications/Aloud.app` ให้เลย** (กัน 2 ก๊อปปี้คนละเวอร์ชัน)
 - `./make_dmg.sh` — ต้องมี Developer ID + keychain profile `aloud-notary` ⇒ **ต้องสมัคร Apple Developer Program $99/ปี ซึ่งตอนนี้ยังไม่ได้สมัคร** ใช้ไม่ได้
-- เซ็นด้วย "Apple Development" อยู่ — รันได้เฉพาะเครื่องนี้ แจกให้เครื่องอื่นต้องกด Open Anyway เอง
-- อัปเวอร์ชันทุกครั้งที่แก้เสร็จ: `CFBundleShortVersionString` **และ** `CFBundleVersion` ให้ตรงกัน (Sparkle เทียบตัวหลัง)
+- เซ็นด้วย "Apple Development" อยู่ — แจกให้เครื่องอื่นต้องกด Open Anyway เอง
+  เครื่องใหม่ต้องมีใบรับรองนี้ + Apple WWDR G3 intermediate ไม่งั้น `make_app.sh` ตกไป ad-hoc แล้วสิทธิ์หลุดทุก build
+- อัปเวอร์ชันทุกครั้งที่แก้เสร็จ: `CFBundleShortVersionString` **และ** `CFBundleVersion` ให้ตรงกัน 
 
 ## เว็บ (GitHub Pages)
 

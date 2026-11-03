@@ -17,6 +17,9 @@ A macOS menu-bar dictation app — hold **Fn**, speak, release, and the AI-corre
 - 📋 **Auto-paste** into the app you started in (simulates ⌘V); if you switched apps, the text waits on the clipboard
 - 🛟 **Nothing lost to a bad connection** — a take that fails to transcribe is kept locally (`~/.aloud/failed/`, newest 5, deleted after 24 h) and can be retried or discarded from the menu
 - 🕘 **Recent Text** in the menu holds your last 5 results, in memory only
+- 🚀 **Launch at Login**, on from the first run; switch it off in the menu or Settings
+- ⎋ **Esc** cancels the take you're recording
+- 🎙️ The mic stays open for 5 minutes after a dictation so the next one keeps its first word; audio stays in a 0.75 s buffer in memory until you press the key
 - 🌊 Live waveform + status overlay (recording → transcribing → fixing → done)
 - 🔒 Key stored locally (`~/.aloud/` or `GROQ_API_KEY` in your shell), never bundled or shipped
 - ⚠️ Signed with an Apple Development certificate, **not notarized** — the first launch on any other Mac needs System Settings › Privacy & Security › Open Anyway

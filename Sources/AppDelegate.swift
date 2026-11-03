@@ -2,6 +2,30 @@ import AppKit
 import SwiftUI
 import Combine
 import AVFoundation
+import ServiceManagement
+
+/// Open at login, through the system's own Login Items list.
+enum LoginItem {
+    static var isOn: Bool { SMAppService.mainApp.status == .enabled }
+    static var needsApproval: Bool { SMAppService.mainApp.status == .requiresApproval }
+
+    static func set(_ on: Bool) {
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+        } catch {
+            DebugLog.log("❌ launch at login: \(error.localizedDescription)")
+        }
+    }
+
+    /// A dictation key is only useful if the app is already running, so this starts on. Once:
+    /// after that the user's choice stands, and macOS tells them it was added.
+    static func enableOnFirstRun() {
+        let key = "launchAtLogin.defaulted"
+        guard !UserDefaults.standard.bool(forKey: key), Bundle.main.bundlePath.hasPrefix("/Applications/") else { return }
+        UserDefaults.standard.set(true, forKey: key)
+        set(true)
+    }
+}
 
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     let controller = DictationController()
@@ -22,9 +46,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
     private var retryItem: NSMenuItem!
     private var discardItem: NSMenuItem!
     private var recentItem: NSMenuItem!
+    private var loginItem: NSMenuItem!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        AVCaptureDevice.requestAccess(for: .audio) { _ in }
+        KeyStore.lockFolder()
         KeyStore.prewarm()
         FailedTakes.discardExpired()
         setupStatusItem()
@@ -73,8 +98,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
 
         if ProcessInfo.processInfo.environment["WHISPER_SELFCHECK"] != nil {
             AudioRecorder.selfCheck(); DictationController.selfCheckAnnotations()
-            CloudTranscriptionService.selfCheck(); DictationController.selfCheckQueue(); exit(0)
+            CloudTranscriptionService.selfCheck(); DictationController.selfCheckQueue()
+            SpeechAudio.selfCheck(); exit(0)
         }
+        LoginItem.enableOnFirstRun()
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        DebugLog.log("🚀 Aloud \(version) · launch at login \(LoginItem.isOn ? "on" : "off") · auto-paste \(AXIsProcessTrusted() ? "on" : "off")")
         if AudioRecorder.recordTestRequested {
             // The value is the take length in seconds (0.2 exercises the too-short guard
             // without needing a fast finger on the hotkey); anything unparseable means 3 s.
@@ -144,6 +173,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
         self.langMenu = langMenu
         menu.addItem(.separator())
 
+        loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLogin), keyEquivalent: "")
+        loginItem.target = self
+        menu.addItem(loginItem)
+
         let settings = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
         settings.target = self
         settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
@@ -186,6 +219,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
             item.state = (code == controller.language) ? .on : .off
         }
 
+        loginItem.state = LoginItem.isOn ? .on : .off
         accessibilityItem.isHidden = AXIsProcessTrusted()
         let failed = FailedTakes.count
         retryItem.isHidden = failed == 0
@@ -202,6 +236,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
         }
     }
 
+    @objc private func toggleLogin() {
+        if LoginItem.needsApproval {
+            SMAppService.openSystemSettingsLoginItems()
+        } else {
+            LoginItem.set(!LoginItem.isOn)
+        }
+    }
     @objc private func openAccessibility() { Paster.openAccessibilitySettings() }
     @objc private func retryFailed() { controller.retryFailedTakes() }
     @objc private func discardFailed() { FailedTakes.discardAll() }
@@ -210,7 +251,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
     }
 
     @objc private func toggleAction() { controller.toggle() }
-    @objc private func toggleCloud() { controller.useCloudSTT.toggle(); updateStates() }
+    @objc private func toggleCloud() { controller.toggleCloud(); updateStates() }
     @objc private func toggleCorrection() { controller.useCorrection.toggle(); updateStates() }
     @objc private func setLanguage(_ sender: NSMenuItem) {
         if let code = sender.representedObject as? String { controller.language = code }
@@ -226,7 +267,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
     @objc private func openSettings() {
         if settingsWindow == nil {
             let w = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 460, height: 760),
+                contentRect: NSRect(x: 0, y: 0, width: 460, height: 600),
                 styleMask: [.titled, .closable], backing: .buffered, defer: false)
             w.title = "Aloud Settings"
             w.contentView = NSHostingView(rootView: SettingsView())
@@ -334,13 +375,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
     private func setupHotkey() {
         let mgr = HotkeyManager.shared
 
-        // Toggle mode: press to start, press again to stop
-        mgr.onKeyDown = { [weak self] in
-            DispatchQueue.main.async { self?.controller.toggle() }
-        }
-
-        // Hold mode: keyDown → start, keyUp → stop (handled inside toggle via holdMode flag)
-        // For hold mode, we need separate start/stop callbacks
+        // Hold mode: keyDown → start, keyUp → stop · toggle mode: each press flips
         mgr.onKeyDown = { [weak self] in
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -356,6 +391,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
             DispatchQueue.main.async {
                 self?.controller.stop()
             }
+        }
+
+        mgr.onCancel = { [weak self] in
+            DispatchQueue.main.async { self?.controller.cancel() }
         }
 
         mgr.isActive = { [weak self] in

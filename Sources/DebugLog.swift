@@ -7,7 +7,11 @@ enum DebugLog {
     private static let lock = NSLock()
     private static var path: String { KeyStore.dir + "/debug.log" }
     private static let stamp: DateFormatter = {
-        let f = DateFormatter(); f.dateFormat = "HH:mm:ss.SSS"; return f
+        let f = DateFormatter()
+        // Fixed locale: a Thai system calendar would stamp the log with the Buddhist year.
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        return f
     }()
 
     /// The log lives next to the API keys, so it gets the same 0600 the keys get, and it

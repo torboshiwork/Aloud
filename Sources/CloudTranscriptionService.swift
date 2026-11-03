@@ -17,6 +17,8 @@ class CloudTranscriptionService {
     static let noSpeech = "no speech"
     /// Audio went up and no words came back: unlike `noSpeech`, the take may hold real speech.
     static let noWords = "no words recognized"
+    /// Audible but too faint to send. Like `noSpeech`, nothing is worth keeping for a retry.
+    static let tooQuiet = "too quiet"
 
     /// English words from recent results, newest first. Sent back as vocabulary so the next
     /// take spells them the same way. Words only, never sentences: a prompt sentence that
@@ -111,9 +113,15 @@ class CloudTranscriptionService {
     /// Completes with the text, or nil and why. The reason travels with the result because
     /// takes can now overlap, so a shared "last failure" could belong to a different take.
     func transcribe(fileURL: URL, language: String, completion: @escaping (String?, String?) -> Void) {
-        guard let audio = SpeechAudio.prepare(fileURL) else {
+        let audio: SpeechAudio.Prepared
+        switch SpeechAudio.prepare(fileURL) {
+        case .speech(let prepared): audio = prepared
+        case .silence:
             DebugLog.log("🔇 no speech — not uploaded")
             completion(nil, Self.noSpeech); return
+        case .tooQuiet:
+            DebugLog.log("🔇 too quiet — not uploaded")
+            completion(nil, Self.tooQuiet); return
         }
         send(audio: audio, language: language, usePrompt: true, retriesLeft: 2) { [weak self] text, failure in
             if let text = text { self?.remember(text) }

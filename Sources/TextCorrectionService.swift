@@ -18,7 +18,7 @@ class TextCorrectionService: ObservableObject {
         }
         let p = provider
         guard let key = LLMSettings.key(for: p) else {
-            print("❌ No key found for \(p.name) (configure in Settings or set env \(p.envKey))")
+            DebugLog.log("❌ Correction: no key for \(p.name)")
             completion(nil); return
         }
 
@@ -107,18 +107,20 @@ class TextCorrectionService: ObservableObject {
             DispatchQueue.main.async { self?.isCorrecting = false }
 
             if let error = error {
-                print("❌ Correction error: \(error.localizedDescription)")
+                DebugLog.log("❌ Correction error: \(error.localizedDescription)")
                 completion(nil); return
             }
             guard let data = data,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                print("❌ Correction: could not parse response")
+                DebugLog.log("❌ Correction: could not parse response")
                 completion(nil); return
             }
 
             let content = Self.extractText(from: json, style: style)
             guard let raw = content else {
-                print("❌ Correction response: \(json)")
+                // The error field only: a full response could echo the user's text into the log.
+                let reason = ((json["error"] as? [String: Any])?["message"] as? String) ?? "no text in response"
+                DebugLog.log("❌ Correction: \(reason.prefix(200))")
                 completion(nil); return
             }
 
