@@ -4,16 +4,6 @@ import AVFoundation
 /// Transcribe audio via cloud STT — supports multiple providers (ElevenLabs Scribe / OpenAI / Groq / Custom)
 /// via STTSettings — see STTProvider.swift
 class CloudTranscriptionService {
-    /// Why the last transcribe returned nil — an API failure must not read as silence.
-    /// Set on a URLSession thread and read by the caller, so it goes through a lock rather
-    /// than being a bare `var` two threads happen not to touch at once today.
-    private let failureLock = NSLock()
-    private var _lastFailure: String?
-    private(set) var lastFailure: String? {
-        get { failureLock.lock(); defer { failureLock.unlock() }; return _lastFailure }
-        set { failureLock.lock(); _lastFailure = newValue; failureLock.unlock() }
-    }
-
     /// Groq accepts 25 MB on the free tier; at 16 kHz mono Int16 (32 kB/s) that is ~13 min.
     /// Stop below it rather than spending the upload to be told no.
     private static let maxBytes = 24 * 1024 * 1024
@@ -22,9 +12,11 @@ class CloudTranscriptionService {
 
     private var provider: STTProvider { STTSettings.current }
 
-    /// `lastFailure` when the take held no speech — the caller shows this differently from
-    /// an API failure, because nothing went wrong.
+    /// The failure reported when the take held no speech — the caller shows this differently
+    /// from an API failure, because nothing went wrong.
     static let noSpeech = "no speech"
+    /// Audio went up and no words came back: unlike `noSpeech`, the take may hold real speech.
+    static let noWords = "no words recognized"
 
     /// English words from recent results, newest first. Sent back as vocabulary so the next
     /// take spells them the same way. Words only, never sentences: a prompt sentence that
@@ -116,40 +108,39 @@ class CloudTranscriptionService {
         return (style == .elevenlabs) ? lang.iso3 : lang.code
     }
 
-    func transcribe(fileURL: URL, language: String, completion: @escaping (String?) -> Void) {
+    /// Completes with the text, or nil and why. The reason travels with the result because
+    /// takes can now overlap, so a shared "last failure" could belong to a different take.
+    func transcribe(fileURL: URL, language: String, completion: @escaping (String?, String?) -> Void) {
         guard let audio = SpeechAudio.prepare(fileURL) else {
-            lastFailure = Self.noSpeech
             DebugLog.log("🔇 no speech — not uploaded")
-            completion(nil); return
+            completion(nil, Self.noSpeech); return
         }
-        send(audio: audio, language: language, usePrompt: true, retriesLeft: 1) { [weak self] text in
+        send(audio: audio, language: language, usePrompt: true, retriesLeft: 2) { [weak self] text, failure in
             if let text = text { self?.remember(text) }
-            completion(text)
+            completion(text, failure)
         }
     }
 
     private func send(audio: SpeechAudio.Prepared, language: String, usePrompt: Bool, retriesLeft: Int,
-                      completion: @escaping (String?) -> Void) {
+                      completion: @escaping (String?, String?) -> Void) {
         let p = provider
         guard let key = STTSettings.key(for: p) else {
-            print("❌ No key found for \(p.name) (configure in Settings or set env \(p.envKey))")
-            completion(nil); return
+            DebugLog.log("❌ No key found for \(p.name) (configure in Settings or set env \(p.envKey))")
+            completion(nil, "no API key"); return
         }
         guard let endpoint = STTSettings.endpoint(for: p) else {
-            print("❌ Invalid endpoint for \(p.name)")
-            completion(nil); return
+            DebugLog.log("❌ Invalid endpoint for \(p.name)")
+            completion(nil, "invalid endpoint"); return
         }
         let fileData = audio.wav
         let seconds = Double(fileData.count - 44) / 32_000
         guard seconds >= Self.minSeconds else {
-            lastFailure = String(format: "too short (%.2fs)", seconds)
             DebugLog.log("⏭ skipped upload: \(String(format: "%.2f", seconds))s < \(Self.minSeconds)s")
-            completion(nil); return
+            completion(nil, String(format: "too short (%.2fs)", seconds)); return
         }
         guard fileData.count <= Self.maxBytes else {
-            lastFailure = "too long (\(Int(seconds / 60)) min — limit is about 13)"
             DebugLog.log("⏭ skipped upload: \(fileData.count / 1024 / 1024)MB over the \(Self.maxBytes / 1024 / 1024)MB limit")
-            completion(nil); return
+            completion(nil, "too long (\(Int(seconds / 60)) min, limit is about 13)"); return
         }
 
         let boundary = "Boundary-\(UUID().uuidString)"
@@ -199,7 +190,6 @@ class CloudTranscriptionService {
         body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
         req.httpBody = body
 
-        self.lastFailure = nil
         let model = STTSettings.model(for: p)
         DebugLog.log("☁️ POST \(endpoint.host ?? "?") model=\(model) lang=\(langCode(language, style: p.style) ?? "auto") prompt=\(usePrompt && p.style == .openAI) body=\(body.count)B")
 
@@ -209,15 +199,20 @@ class CloudTranscriptionService {
             // the request itself is wrong and resending only burns another second.
             let transient = error != nil || code == 429 || (500...599).contains(code)
             if transient, retriesLeft > 0 {
-                DebugLog.log("↻ retrying after \(error.map { "network: \($0.localizedDescription)" } ?? "HTTP \(code)")")
-                self?.send(audio: audio, language: language, usePrompt: usePrompt,
-                           retriesLeft: retriesLeft - 1, completion: completion)
+                // Resending at once failed both tries in the log, 0.15 s apart. Wait it out,
+                // and take the server's word for how long when it gives one.
+                let header = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After")
+                let delay = min(header.flatMap(Double.init) ?? Double(3 - retriesLeft), 20)
+                DebugLog.log("↻ retrying in \(delay)s after \(error.map { "network: \($0.localizedDescription)" } ?? "HTTP \(code)")")
+                DispatchQueue.global().asyncAfter(deadline: .now() + delay) {
+                    self?.send(audio: audio, language: language, usePrompt: usePrompt,
+                               retriesLeft: retriesLeft - 1, completion: completion)
+                }
                 return
             }
             if let error = error {
-                self?.lastFailure = "network: \(error.localizedDescription)"
                 DebugLog.log("❌ \(p.name) network error: \(error.localizedDescription)")
-                completion(nil); return
+                completion(nil, "network error"); return
             }
             // Never log the transcript itself — that is the user's speech sitting in a
             // plaintext file. Only failures print a body, and those carry an API error.
@@ -228,17 +223,14 @@ class CloudTranscriptionService {
                 DebugLog.log("☁️ HTTP \(code) · \(bodyText.prefix(300))")
             }
             guard code == 200 else {
-                self?.lastFailure = "HTTP \(code)"
-                completion(nil); return
+                completion(nil, code == 401 ? "API key rejected" : "HTTP \(code)"); return
             }
             guard let data = data,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                self?.lastFailure = "unparseable response"
-                completion(nil); return
+                completion(nil, "unparseable response"); return
             }
             guard let text = Self.keptText(json) else {
-                self?.lastFailure = "no text field in response"
-                completion(nil); return
+                completion(nil, "no text field in response"); return
             }
             // A prompt that happens to match what was said can make Whisper skip that stretch
             // as already written. Real takes in the log run 6.7 chars per second at the 5th
@@ -250,13 +242,13 @@ class CloudTranscriptionService {
             DebugLog.log(String(format: "📏 %.1f chars/s over %.1fs voiced", rate, audio.voicedSeconds))
             if usePrompt, p.style == .openAI, rate < minRate, let self = self {
                 DebugLog.log(String(format: "↻ %.1f chars/s looks like skipped audio — retrying without prompt", rate))
-                self.send(audio: audio, language: language, usePrompt: false, retriesLeft: 0) { plain in
+                self.send(audio: audio, language: language, usePrompt: false, retriesLeft: 0) { plain, failure in
                     let best = [text, plain ?? ""].max { $0.count < $1.count } ?? text
-                    completion(best.isEmpty ? nil : best)
+                    completion(best.isEmpty ? nil : best, best.isEmpty ? failure ?? Self.noWords : nil)
                 }
                 return
             }
-            completion(text.isEmpty ? nil : text)
+            completion(text.isEmpty ? nil : text, text.isEmpty ? Self.noWords : nil)
         }.resume()
     }
 }

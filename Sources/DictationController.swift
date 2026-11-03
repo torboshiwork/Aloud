@@ -34,27 +34,40 @@ class DictationController: ObservableObject {
     private let whisper = WhisperService()
     private let cloud = CloudTranscriptionService()
     private let correction = TextCorrectionService()
-    private var processing = false
+    private var queue = TakeQueue()
     private var cancellables = Set<AnyCancellable>()
+    /// App in front when each take began, oldest first, so its text can't land somewhere else.
+    private var target: pid_t?
+    private var finishedTargets: [pid_t?] = []
+    /// What the overlay had to say while a newer take was recording over it.
+    private var deferredNotice: Stage?
+    /// The last few results, newest first. In memory only: nothing the user said goes to disk.
+    private(set) var recent: [String] = []
 
     init() {
         recorder.$recordedFileURL
             .compactMap { $0 }
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] url in self?.handleAudio(url) }
+            .sink { [weak self] url in
+                guard let self = self else { return }
+                self.process(url, target: self.finishedTargets.isEmpty ? nil : self.finishedTargets.removeFirst())
+            }
             .store(in: &cancellables)
     }
 
     private let maxRecordingSeconds: TimeInterval = 600
     private var takeID = 0
 
-    func toggle() { recorder.isRecording ? stop() : start() }
+    func toggle() { recorder.isRecording && !stopping ? stop() : start() }
 
     func start() {
-        guard !processing, !recorder.isRecording else { return }
+        // A press during the tail must not vanish: end the old take now and start the new one.
+        if pendingTail != nil { pendingTail?.cancel(); finishStop() }
+        guard !recorder.isRecording else { return }
         recorder.startRecording()
         isRecording = recorder.isRecording
         if isRecording {
+            target = NSWorkspace.shared.frontmostApplication?.processIdentifier
             status = "Listening…"
             stage = .recording
             // A latched (double-tap) take has no hand on the key to end it. Groq refuses a
@@ -67,8 +80,7 @@ class DictationController: ObservableObject {
                 self.stop()
             }
         } else {
-            status = "❌ Microphone unavailable"
-            stage = .error("Microphone unavailable")
+            notify(.error("Microphone unavailable"), status: "❌ Microphone unavailable")
         }
     }
 
@@ -76,6 +88,7 @@ class DictationController: ObservableObject {
     /// that instant clips it. Keep capturing briefly — the UI already says it stopped.
     private let tailSeconds: TimeInterval = 0.3
     private var stopping = false
+    private var pendingTail: DispatchWorkItem?
 
     func stop() {
         guard recorder.isRecording, !stopping else { return }
@@ -86,81 +99,115 @@ class DictationController: ObservableObject {
         isRecording = false
         status = "⏳ Processing…"
         stage = .transcribing
-        DispatchQueue.main.asyncAfter(deadline: .now() + tailSeconds) { [weak self] in
-            self?.recorder.stopRecording()
-            self?.stopping = false
+        let tail = DispatchWorkItem { [weak self] in self?.finishStop() }
+        pendingTail = tail
+        DispatchQueue.main.asyncAfter(deadline: .now() + tailSeconds, execute: tail)
+    }
+
+    private func finishStop() {
+        pendingTail = nil
+        finishedTargets.append(target)
+        recorder.stopRecording()
+        stopping = false
+        if let notice = deferredNotice {
+            deferredNotice = nil
+            notify(notice, status: status)
         }
     }
 
-    private func handleAudio(_ url: URL) {
-        processing = true
-        let lang = language
+    /// Show a result on the overlay long enough to read, then fall back to whatever is still
+    /// in progress. Never covers a take being recorded: that one waits until the key comes up.
+    private func notify(_ notice: Stage, status text: String) {
+        status = text
+        guard !recorder.isRecording else { deferredNotice = notice; return }
+        stage = notice
+        var dwell = 1.2
+        if case .error = notice { dwell = 4 }
+        DispatchQueue.main.asyncAfter(deadline: .now() + dwell) { [weak self] in
+            guard let self = self, self.stage == notice else { return }
+            self.stage = self.queue.inFlight > 0 ? .transcribing : .idle
+        }
+    }
 
-        let finishOnMain: (String) -> Void = { [weak self] text in
+    /// Takes may overlap: speaking again no longer waits for the last one to come back, because
+    /// a press that was ignored meant the user talked into nothing. Results still land in the
+    /// order they were spoken, whichever the server answers first.
+    private func process(_ url: URL, target: pid_t?) {
+        let ticket = queue.ticket()
+        let lang = language
+        let settle: (@escaping () -> Void) -> Void = { [weak self] deliver in
             DispatchQueue.main.async {
-                guard let self = self else { return }
-                // แม้ correction ปิดอยู่ หรือ LLM มองข้ามคำเฉพาะ ก็ให้ dictionary เป็นเจ้าบทบาทสุดท้าย
-                let final = CorrectionDictionary.shared.apply(to: text)
-                let snippet = String(final.prefix(28))
-                self.status = "✅ " + snippet
-                self.stage = .done(snippet)
-                self.processing = false
-                Paster.paste(final)
-                // กลับเป็น idle หลังโชว์สักครู่
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-                    guard let self = self else { return }
-                    if self.stage == .done(snippet) { self.stage = .idle }
-                }
+                self?.queue.finish(ticket, deliver).forEach { $0() }
             }
         }
 
-        let afterSTT: (String?) -> Void = { [weak self] result in
+        let afterSTT: (String?, String?) -> Void = { [weak self] result, failure in
             guard let self = self else { return }
             // ลบคำบรรยายเสียง/เหตุการณ์ที่ STT เติมมา เช่น (เสียงลม) (wind) [background noise]
             let text = (result.map { self.stripSoundAnnotations($0) }) ?? ""
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                // An API failure is not silence — say which one it was.
-                let failure = self.useCloudSTT ? self.cloud.lastFailure : nil
-                let why = (failure == nil || failure == CloudTranscriptionService.noSpeech)
-                    ? "No speech detected" : "STT failed (\(failure!))"
+                // An API failure is not silence — say which one it was, and keep the audio.
+                let failure = result == nil ? failure ?? CloudTranscriptionService.noWords
+                                            : CloudTranscriptionService.noSpeech
+                let silent = failure == CloudTranscriptionService.noSpeech
+                if silent { try? FileManager.default.removeItem(at: url) } else { FailedTakes.keep(url) }
+                let why = silent ? "No speech detected" : "\(failure) · retry in menu"
                 DebugLog.log("⚠️ empty result → \(why)")
-                DispatchQueue.main.async {
-                    self.status = "⚠️ " + why
-                    self.stage = .error(why)
-                    self.processing = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                        if case .error = self?.stage { self?.stage = .idle }
-                    }
-                }
+                settle { self.notify(.error(why), status: "⚠️ " + why) }
                 return
             }
+            try? FileManager.default.removeItem(at: url)
             if self.useCorrection {
                 DispatchQueue.main.async {
                     self.status = "✨ AI correction…"
-                    self.stage = .correcting
+                    if !self.recorder.isRecording { self.stage = .correcting }
                 }
                 self.correction.correct(text: text, language: lang) { corrected in
-                    finishOnMain(corrected ?? text)
+                    settle { self.deliver(corrected ?? text, target: target) }
                 }
             } else {
-                finishOnMain(text)
+                settle { self.deliver(text, target: target) }
             }
-        }
-
-        DispatchQueue.main.async {
-            self.status = self.useCloudSTT ? "☁️ Transcribing…" : "📝 Transcribing…"
-            self.stage = .transcribing
         }
 
         if useCloudSTT {
-            cloud.transcribe(fileURL: url, language: lang) { result in
-                try? FileManager.default.removeItem(at: url)
-                afterSTT(result)
-            }
-        } else {
+            status = "☁️ Transcribing…"
+            cloud.transcribe(fileURL: url, language: lang, completion: afterSTT)
+        } else if whisper.isAvailable {
+            status = "📝 Transcribing…"
             whisper.language = lang
-            whisper.transcribe(fileURL: url) { result in afterSTT(result) }
+            whisper.transcribe(fileURL: url) { result in afterSTT(result, "local Whisper failed") }
+        } else {
+            afterSTT(nil, "local Whisper not installed")
         }
+    }
+
+    private func deliver(_ text: String, target: pid_t?) {
+        // แม้ correction ปิดอยู่ หรือ LLM มองข้ามคำเฉพาะ ก็ให้ dictionary เป็นเจ้าบทบาทสุดท้าย
+        let final = CorrectionDictionary.shared.apply(to: text)
+        recent = Array(([final] + recent).prefix(5))
+        // Logs the outcome only: the text itself never goes in the log.
+        switch Paster.paste(final, into: target) {
+        case .pasted:
+            DebugLog.log("📋 pasted")
+            let snippet = String(final.prefix(28))
+            notify(.done(snippet), status: "✅ " + snippet)
+        case .noPermission:
+            DebugLog.log("📋 copied only — no Accessibility permission")
+            notify(.error("Copied — press ⌘V (no Accessibility)"), status: "⚠️ Copied, not pasted: Accessibility is off")
+        case .appChanged:
+            DebugLog.log("📋 copied only — frontmost app changed")
+            notify(.error("App changed — copied, press ⌘V"), status: "⚠️ Copied, not pasted: the app changed")
+        }
+    }
+
+    func retryFailedTakes() {
+        let urls = FailedTakes.takeAll()
+        guard !urls.isEmpty else { return }
+        DebugLog.log("🔁 retrying \(urls.count) failed take(s)")
+        if !recorder.isRecording { stage = .transcribing }
+        // No target: the user asked for this now, so the text belongs wherever they are now.
+        urls.forEach { process($0, target: nil) }
     }
 
     /// Sound/event tags the STT inserts — (เสียงลม) [applause] *laughs*.
@@ -207,18 +254,106 @@ class DictationController: ObservableObject {
     }
 }
 
+/// Hands finished takes over in the order they were recorded, whichever came back first.
+/// Main thread only. A ticket must always be finished, or everything after it waits forever.
+struct TakeQueue {
+    private var issued = 0
+    private var next = 0
+    private var finished: [Int: () -> Void] = [:]
+
+    var inFlight: Int { issued - next }
+
+    mutating func ticket() -> Int {
+        defer { issued += 1 }
+        return issued
+    }
+
+    /// The deliveries now due, oldest first.
+    mutating func finish(_ ticket: Int, _ deliver: @escaping () -> Void) -> [() -> Void] {
+        finished[ticket] = deliver
+        var due: [() -> Void] = []
+        while let d = finished.removeValue(forKey: next) {
+            due.append(d)
+            next += 1
+        }
+        return due
+    }
+}
+
+/// Audio of takes that could not be transcribed, kept so a dropped connection doesn't cost
+/// the user what they said. Removed once retried or discarded, and after a day regardless.
+/// ponytail: the newest 5 only, enough to ride out an outage without hoarding recordings.
+enum FailedTakes {
+    private static let maxKept = 5
+    private static let maxAge: TimeInterval = 24 * 60 * 60
+    private static var dir: String { KeyStore.dir + "/failed" }
+
+    private static var files: [URL] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
+        return names.filter { $0.hasSuffix(".wav") }.sorted()
+            .map { URL(fileURLWithPath: dir + "/" + $0) }
+    }
+
+    static var count: Int { files.count }
+
+    static func keep(_ url: URL) {
+        let fm = FileManager.default
+        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true,
+                                attributes: [.posixPermissions: 0o700])
+        // Time first so names sort oldest-first; the UUID covers two takes in one millisecond.
+        let name = String(format: "%015d-", Int(Date().timeIntervalSince1970 * 1000)) + UUID().uuidString + ".wav"
+        let kept = URL(fileURLWithPath: dir + "/" + name)
+        guard (try? fm.moveItem(at: url, to: kept)) != nil else { return }
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: kept.path)
+        files.dropLast(maxKept).forEach { try? fm.removeItem(at: $0) }
+    }
+
+    /// Moves them out for processing, oldest first. A take that fails again comes back via `keep`.
+    static func takeAll() -> [URL] {
+        files.compactMap { file in
+            let temp = FileManager.default.temporaryDirectory
+                .appendingPathComponent("whisper_\(UUID().uuidString).wav")
+            return (try? FileManager.default.moveItem(at: file, to: temp)) != nil ? temp : nil
+        }
+    }
+
+    static func discardAll() { files.forEach { try? FileManager.default.removeItem(at: $0) } }
+
+    static func discardExpired() {
+        for file in files {
+            let date = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            if let date = date, Date().timeIntervalSince(date) > maxAge {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
+    }
+}
+
+enum PasteOutcome { case pasted, noPermission, appChanged }
+
 /// Copy text to clipboard and simulate ⌘V into the focused app (requires Accessibility permission)
 enum Paster {
     private static var didPrompt = false
 
-    static func paste(_ text: String) {
+    static func copy(_ text: String) {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
+    }
 
-        // ไม่มีสิทธิ์ Accessibility → เก็บใน clipboard เงียบๆ ผู้ใช้กด ⌘V เอง
+    /// `target` is the app the take was meant for; nil pastes wherever the user is now.
+    /// ponytail: compares apps, not windows or fields, so a new tab in the same app still pastes.
+    @discardableResult
+    static func paste(_ text: String, into target: pid_t?) -> PasteOutcome {
+        copy(text)
+
+        // Long takes leave time to move on, and the text must not land in whatever is in front.
+        if let target = target, NSWorkspace.shared.frontmostApplication?.processIdentifier != target {
+            return .appChanged
+        }
+        // ไม่มีสิทธิ์ Accessibility → เก็บใน clipboard ผู้ใช้กด ⌘V เอง
         // (ห้ามเด้ง dialog ตรงนี้ จะวนระหว่าง transcribe ไม่หยุด)
-        guard AXIsProcessTrusted() else { return }
+        guard AXIsProcessTrusted() else { return .noPermission }
 
         // Small delay to ensure clipboard is set before simulating keystroke
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
@@ -230,6 +365,15 @@ enum Paster {
             up?.flags = .maskCommand
             down?.post(tap: .cghidEventTap)
             up?.post(tap: .cghidEventTap)
+        }
+        return .pasted
+    }
+
+    /// The Accessibility page itself. Needed because a rebuild with a new signature leaves the
+    /// old entry showing as on while it no longer applies, so the system never prompts again.
+    static func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
         }
     }
 
@@ -262,5 +406,21 @@ extension DictationController {
         eq("ดูข้อ [3] ด้วย", "ดูข้อ [3] ด้วย", "real bracket")
         eq("ค่า (x + y) เท่าไหร่", "ค่า (x + y) เท่าไหร่", "real formula")
         print("✅ stripSoundAnnotations self-check passed (4 tags removed, 3 real parentheticals kept)")
+    }
+
+    /// precondition, not assert: make_app.sh builds release, where assert compiles away.
+    static func selfCheckQueue() {
+        var q = TakeQueue()
+        var got: [Int] = []
+        let a = q.ticket(), b = q.ticket(), c = q.ticket()
+        precondition(q.inFlight == 3, "three tickets in flight")
+        // The newest answers first: nothing is due until the oldest is in.
+        precondition(q.finish(c) { got.append(c) }.isEmpty, "take 3 jumped the queue")
+        q.finish(a) { got.append(a) }.forEach { $0() }
+        precondition(got == [a], "take 1 not delivered alone")
+        q.finish(b) { got.append(b) }.forEach { $0() }
+        precondition(got == [a, b, c], "wrong order: \(got)")
+        precondition(q.inFlight == 0, "queue not drained")
+        print("✅ TakeQueue self-check passed (out-of-order answers delivered in spoken order)")
     }
 }

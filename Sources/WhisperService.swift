@@ -27,6 +27,11 @@ class WhisperService: ObservableObject {
         return "\(modelDir)/ggml-base.bin"
     }
 
+    var isAvailable: Bool {
+        FileManager.default.isExecutableFile(atPath: whisperPath)
+            && FileManager.default.fileExists(atPath: modelPath)
+    }
+
     func transcribe(fileURL: URL, completion: @escaping (String?) -> Void) {
         // Check model file exists
         guard FileManager.default.fileExists(atPath: modelPath) else {

@@ -17,6 +17,8 @@ Fork ของ [Gamezxz/WhisperApp](https://github.com/Gamezxz/WhisperApp) · re
   (วัดได้: หายครึ่งเทค) มี guard ถามซ้ำแบบไม่มี prompt ถ้าได้ < 4 ตัวอักษร/วินาที (เทคที่พูด ≥10 วิ ใช้ < 6)
 - **`compression_ratio` ใช้เกณฑ์ 2.4 กับภาษาไทยไม่ได้** — วัดเป็น byte UTF-8 และ Groq รายงานทั้งหน้าต่าง ~30 วิ
   เสียงพูดปกติได้ 2.18–2.46 เกณฑ์ 2.4 เคยทำท่อนกลางของเทคยาวหาย ตอนนี้ข้อความ non-ASCII เกินครึ่งใช้ 3.5 (v2.3.3)
+- **พูดซ้อนได้** (v2.4.0): `TakeQueue` วางข้อความตามลำดับที่พูด ทุก ticket ต้อง finish เสมอ ไม่งั้น take ถัดไปค้าง
+- **ถอดไม่สำเร็จ = เก็บเสียง** ที่ `~/.aloud/failed/` (ล่าสุด 5 ไฟล์, 24 ชม.) ส่วน "ไม่มีเสียงพูด" ลบทันที
 - **ไมค์:** เปิดค้าง 60 วิหลังพูดจบแล้วปล่อย (`warmIdleSeconds` ใน `AudioRecorder.swift`)
   cold start ของ AVAudioEngine วัดได้ 372ms ถ้าปล่อยทันทีคำแรกจะหาย
 - **Logo:** `assets/Aloud.icns` สร้างจาก `assets/Codex Image Sep 10, 2026, 02_27_31 AM.png` ด้วย sips + iconutil

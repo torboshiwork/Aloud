@@ -14,7 +14,9 @@ A macOS menu-bar dictation app — hold **Fn**, speak, release, and the AI-corre
 - ⚡ **One key, one provider** — a single Groq API key powers both transcription (`whisper-large-v3`) and AI correction (`qwen/qwen3.8-27b`)
 - ✨ **AI text correction** — fixes misheard words only; a correction that changes more than 15% is discarded
 - 🔇 **No ghost text** — takes with no speech are never sent, so a mis-press pastes nothing
-- 📋 **Auto-paste** into the focused app (simulates ⌘V)
+- 📋 **Auto-paste** into the app you started in (simulates ⌘V); if you switched apps, the text waits on the clipboard
+- 🛟 **Nothing lost to a bad connection** — a take that fails to transcribe is kept locally (`~/.aloud/failed/`, newest 5, deleted after 24 h) and can be retried or discarded from the menu
+- 🕘 **Recent Text** in the menu holds your last 5 results, in memory only
 - 🌊 Live waveform + status overlay (recording → transcribing → fixing → done)
 - 🔒 Key stored locally (`~/.aloud/` or `GROQ_API_KEY` in your shell), never bundled or shipped
 - ⚠️ Signed with an Apple Development certificate, **not notarized** — the first launch on any other Mac needs System Settings › Privacy & Security › Open Anyway

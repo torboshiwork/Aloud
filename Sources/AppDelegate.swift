@@ -18,10 +18,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
     private var cloudItem: NSMenuItem!
     private var correctionItem: NSMenuItem!
     private var langMenu: NSMenu!
+    private var accessibilityItem: NSMenuItem!
+    private var retryItem: NSMenuItem!
+    private var discardItem: NSMenuItem!
+    private var recentItem: NSMenuItem!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AVCaptureDevice.requestAccess(for: .audio) { _ in }
         KeyStore.prewarm()
+        FailedTakes.discardExpired()
         setupStatusItem()
         setupPanel()
         setupHotkey()
@@ -68,7 +73,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
 
         if ProcessInfo.processInfo.environment["WHISPER_SELFCHECK"] != nil {
             AudioRecorder.selfCheck(); DictationController.selfCheckAnnotations()
-            CloudTranscriptionService.selfCheck(); exit(0)
+            CloudTranscriptionService.selfCheck(); DictationController.selfCheckQueue(); exit(0)
         }
         if AudioRecorder.recordTestRequested {
             // The value is the take length in seconds (0.2 exercises the too-short guard
@@ -97,6 +102,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
         toggleItem = NSMenuItem(title: "Start Speaking (\(hk))", action: #selector(toggleAction), keyEquivalent: "")
         toggleItem.target = self
         menu.addItem(toggleItem)
+
+        // Shown only when they apply (see updateStates).
+        accessibilityItem = NSMenuItem(title: "⚠️ Turn On Accessibility to Auto-Paste…", action: #selector(openAccessibility), keyEquivalent: "")
+        accessibilityItem.target = self
+        menu.addItem(accessibilityItem)
+        retryItem = NSMenuItem(title: "", action: #selector(retryFailed), keyEquivalent: "")
+        retryItem.target = self
+        menu.addItem(retryItem)
+        discardItem = NSMenuItem(title: "Discard Failed Recordings", action: #selector(discardFailed), keyEquivalent: "")
+        discardItem.target = self
+        menu.addItem(discardItem)
+        recentItem = NSMenuItem(title: "Recent Text", action: nil, keyEquivalent: "")
+        recentItem.submenu = NSMenu()
+        menu.addItem(recentItem)
         menu.addItem(.separator())
 
         cloudItem = NSMenuItem(title: "STT: Cloud", action: #selector(toggleCloud), keyEquivalent: "")
@@ -166,6 +185,28 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
             let code = item.representedObject as? String
             item.state = (code == controller.language) ? .on : .off
         }
+
+        accessibilityItem.isHidden = AXIsProcessTrusted()
+        let failed = FailedTakes.count
+        retryItem.isHidden = failed == 0
+        retryItem.title = failed == 1 ? "Retry Failed Recording" : "Retry \(failed) Failed Recordings"
+        discardItem.isHidden = failed == 0
+        recentItem.isHidden = controller.recent.isEmpty
+        recentItem.submenu?.removeAllItems()
+        for text in controller.recent {
+            let title = text.count > 50 ? text.prefix(50) + "…" : text
+            let item = NSMenuItem(title: String(title), action: #selector(copyRecent(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = text
+            recentItem.submenu?.addItem(item)
+        }
+    }
+
+    @objc private func openAccessibility() { Paster.openAccessibilitySettings() }
+    @objc private func retryFailed() { controller.retryFailedTakes() }
+    @objc private func discardFailed() { FailedTakes.discardAll() }
+    @objc private func copyRecent(_ sender: NSMenuItem) {
+        if let text = sender.representedObject as? String { Paster.copy(text) }
     }
 
     @objc private func toggleAction() { controller.toggle() }
