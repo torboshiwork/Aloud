@@ -99,7 +99,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
         if ProcessInfo.processInfo.environment["WHISPER_SELFCHECK"] != nil {
             AudioRecorder.selfCheck(); DictationController.selfCheckAnnotations()
             CloudTranscriptionService.selfCheck(); DictationController.selfCheckQueue()
-            SpeechAudio.selfCheck(); exit(0)
+            SpeechAudio.selfCheck(); LevelTrace.selfCheck(); exit(0)
         }
         LoginItem.enableOnFirstRun()
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
