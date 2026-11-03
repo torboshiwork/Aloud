@@ -67,7 +67,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
         }
 
         if ProcessInfo.processInfo.environment["WHISPER_SELFCHECK"] != nil {
-            AudioRecorder.selfCheck(); DictationController.selfCheckAnnotations(); exit(0)
+            AudioRecorder.selfCheck(); DictationController.selfCheckAnnotations()
+            CloudTranscriptionService.selfCheck(); exit(0)
         }
         if AudioRecorder.recordTestRequested {
             // The value is the take length in seconds (0.2 exercises the too-short guard

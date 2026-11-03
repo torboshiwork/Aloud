@@ -65,24 +65,38 @@ class CloudTranscriptionService {
         recentLock.unlock()
     }
 
+    /// Above this compression_ratio a decode window counts as a repetition loop. Whisper's 2.4
+    /// assumes one byte per character, but the ratio is measured on UTF-8, where Thai repeats
+    /// its lead bytes. Groq also reports it for the whole ~30 s window, so it grows with how
+    /// much was said. Measured on clean Thai speech: 2.18–2.46, and at 2.46 a whole window
+    /// vanished from the middle of a take. Looped Thai text runs 3.7 and up.
+    /// ponytail: one cut-off per take; a loop under 3.5 now pastes, which beats losing speech.
+    static func repetitionLimit(_ text: String) -> Double {
+        let letters = text.unicodeScalars.filter { !$0.properties.isWhitespace }
+        return letters.filter { !$0.isASCII }.count * 2 > letters.count ? 3.5 : 2.4
+    }
+
     /// verbose_json carries per-segment confidence; keep only segments that read as speech.
-    /// Thresholds are Whisper's own: it discards a segment with no_speech_prob > 0.6 and
-    /// avg_logprob < -1, and treats compression_ratio > 2.4 as a repetition loop.
+    /// Whisper's own no-speech rule is no_speech_prob > 0.6 and avg_logprob < -1.
     /// Plain `{ "text": ... }` (ElevenLabs, or a server without segments) passes through.
     static func keptText(_ json: [String: Any]) -> String? {
         guard let segments = json["segments"] as? [[String: Any]], !segments.isEmpty else {
             return (json["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        let limit = repetitionLimit(segments.compactMap { $0["text"] as? String }.joined())
         var dropped = 0
+        var maxRatio = 0.0
         let kept = segments.filter { seg in
             let noSpeech = seg["no_speech_prob"] as? Double ?? 0
             let logprob = seg["avg_logprob"] as? Double ?? 0
             let ratio = seg["compression_ratio"] as? Double ?? 0
-            let invented = (noSpeech > 0.6 && logprob < -1) || ratio > 2.4
+            maxRatio = max(maxRatio, ratio)
+            let invented = (noSpeech > 0.6 && logprob < -1) || ratio > limit
             if invented { dropped += 1 }
             return !invented
         }
-        DebugLog.log("🧩 \(segments.count) segments · dropped \(dropped)")
+        DebugLog.log(String(format: "🧩 %d segments · dropped %d · max ratio %.2f (limit %.1f)",
+                            segments.count, dropped, maxRatio, limit))
         // Segments end where the speaker paused, which in Thai is where a space goes —
         // Groq's own `text` glues them ("2 โมงตอนนี้เว็บไซต์").
         return kept.compactMap { ($0["text"] as? String)?.trimmingCharacters(in: .whitespaces) }
@@ -229,8 +243,12 @@ class CloudTranscriptionService {
             // A prompt that happens to match what was said can make Whisper skip that stretch
             // as already written. Real takes in the log run 6.7 chars per second at the 5th
             // percentile; the measured skip came in at 3.2. Under 4, ask again without it.
+            // A long take can lose a stretch and still average above 4, so it gets a higher bar.
+            // ponytail: 6 is an estimate; tune it from the 📏 lines in debug.log.
             let rate = Double(text.filter { !$0.isWhitespace }.count) / max(audio.voicedSeconds, 0.5)
-            if usePrompt, p.style == .openAI, rate < 4, let self = self {
+            let minRate = audio.voicedSeconds >= 10 ? 6.0 : 4.0
+            DebugLog.log(String(format: "📏 %.1f chars/s over %.1fs voiced", rate, audio.voicedSeconds))
+            if usePrompt, p.style == .openAI, rate < minRate, let self = self {
                 DebugLog.log(String(format: "↻ %.1f chars/s looks like skipped audio — retrying without prompt", rate))
                 self.send(audio: audio, language: language, usePrompt: false, retriesLeft: 0) { plain in
                     let best = [text, plain ?? ""].max { $0.count < $1.count } ?? text
@@ -240,5 +258,28 @@ class CloudTranscriptionService {
             }
             completion(text.isEmpty ? nil : text)
         }.resume()
+    }
+}
+
+// MARK: - Self-check
+// WHISPER_SELFCHECK=1 Aloud.app/Contents/MacOS/Aloud
+// precondition, not assert: make_app.sh builds release, where assert compiles away.
+extension CloudTranscriptionService {
+    static func selfCheck() {
+        func seg(_ text: String, ratio: Double, noSpeech: Double = 0, logprob: Double = -0.1) -> [String: Any] {
+            ["text": text, "compression_ratio": ratio, "no_speech_prob": noSpeech, "avg_logprob": logprob]
+        }
+        func kept(_ segments: [[String: Any]]) -> String? { keptText(["segments": segments]) }
+
+        // The bug: clean Thai speech at Groq's measured 2.46 lost a whole window.
+        precondition(kept([seg("เรื่องต่อมาคือหน้าร้าน", ratio: 2.46)]) == "เรื่องต่อมาคือหน้าร้าน", "Thai speech dropped")
+        // English words inside a Thai take share its window's ratio and must survive with it.
+        precondition(kept([seg("ขอบคุณลูกค้าทุกท่านที่มาร่วมงานวันนี้", ratio: 2.6), seg("deadline", ratio: 2.6)])
+                     == "ขอบคุณลูกค้าทุกท่านที่มาร่วมงานวันนี้ deadline", "mixed take dropped")
+        // Still caught: real loops in either language, and invented text over silence.
+        precondition(kept([seg("ขอบคุณที่รับชมครับ ขอบคุณที่รับชมครับ", ratio: 3.73)]) == "", "Thai loop kept")
+        precondition(kept([seg("Thank you for watching.", ratio: 2.6)]) == "", "English loop kept")
+        precondition(kept([seg("โอเค", ratio: 1.0, noSpeech: 0.9, logprob: -1.5)]) == "", "no-speech rule lost")
+        print("✅ CloudTranscriptionService self-check passed (2 speech kept, 3 invented dropped)")
     }
 }
