@@ -33,12 +33,12 @@ enum SpeechAudio {
     private static let minVoiceRMS: Float = 0.006
     /// Less voice than this is a key click or a breath, not a word.
     private static let minVoicedSeconds = 0.25
-    /// Keeping audio is a lower bar than deciding a take holds speech: a voice that drops
-    /// mid-take sits under `minVoiceRMS`, and trimming to that bar cut a sentence 30 dB down
-    /// out of the take (62% of the words back; 90% at this bar, with a 0.001 noise floor).
-    /// 2× the floor was worse: at a 0.002 floor it sent amplified noise and got 24% back.
-    /// ponytail: pauses over fluctuating noise stay untrimmed. No invented text in that test;
-    /// raise softMultiple if takes with long pauses start pasting words nobody said.
+    /// Faint-but-audible: only for telling "spoke too softly" from silence. Never for choosing
+    /// what to send. v2.5.0 kept every frame above this bar, and a real room (rms 0.0009)
+    /// crosses it often enough that the seconds before the first word went up too: with 6 s
+    /// of the user's own room noise ahead of a take, 6 of 8 real takes came back as invented
+    /// English ("Private, Private,") or lost whole, against none when cut at `minVoiceRMS`.
+    /// On the same takes without the lead-in, both bars gave identical text.
     private static let softRMS: Float = 0.002
     private static let softMultiple: Float = 2.5
     /// This much faint audio in a take with no clear voice reads as speaking too softly.
@@ -81,9 +81,9 @@ enum SpeechAudio {
             return quietSeconds >= minQuietSeconds ? .tooQuiet : .silence
         }
 
-        // Keep a frame when anything audible is within padFrames of it.
+        // Keep a frame when voice is within padFrames of it.
         var keep = [Bool](repeating: false, count: frames)
-        for f in 0..<frames where audible[f] {
+        for f in 0..<frames where voiced[f] {
             for k in max(0, f - padFrames)...min(frames - 1, f + padFrames) { keep[k] = true }
         }
         // Quiet takes are brought up to a normal level. Measured: speech peaking at 0.05 with
@@ -150,10 +150,11 @@ extension SpeechAudio {
         }
         if case .silence = take([(2, 0)]) {} else { preconditionFailure("room noise is not silence") }
         if case .tooQuiet = take([(1, 0), (2, 0.003), (1, 0)]) {} else { preconditionFailure("faint voice not flagged") }
-        // A voice dropping 30 dB mid-take stays in, with a long silence around it still cut.
-        guard case .speech(let kept) = take([(2, 0.05), (2, 0.003), (4, 0)]) else { preconditionFailure("loud take refused") }
+        // Holding the key before speaking: the faint room ahead of the voice is not sent,
+        // because Whisper writes words into it. Only the 2 s of voice and its padding go up.
+        guard case .speech(let kept) = take([(4, 0.003), (2, 0.05), (1, 0)]) else { preconditionFailure("loud take refused") }
         let sent = Double(kept.wav.count - 44) / 32_000
-        precondition(sent > 3.9 && sent < 5, "kept \(sent)s, wanted the 4 s of voice plus padding")
-        print("✅ SpeechAudio self-check passed (silence, too quiet, soft words kept, pause trimmed)")
+        precondition(sent > 1.9 && sent < 2.7, "sent \(sent)s, wanted the 2 s of voice plus padding")
+        print("✅ SpeechAudio self-check passed (silence, too quiet, room before the voice cut)")
     }
 }
