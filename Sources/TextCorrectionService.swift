@@ -57,7 +57,9 @@ class TextCorrectionService: ObservableObject {
         var req = URLRequest(url: endpoint)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.timeoutInterval = 60
+        // Answers take 0.26 s at the median and 0.54 s at p90 in the log. One stalled for 30 s
+        // while Groq was over capacity, and the text waited with it. Past this, paste as heard.
+        req.timeoutInterval = 4
 
         let body: [String: Any]
         switch p.style {
@@ -75,6 +77,12 @@ class TextCorrectionService: ObservableObject {
             // fix (gpt-oss measured), so turn it off where the model allows it.
             if model.hasPrefix("qwen/") { openAIBody["reasoning_effort"] = "none" }
             if model.hasPrefix("openai/gpt-oss") { openAIBody["reasoning_effort"] = "low" }
+            // Groq holds the requested max against a 1000-token-per-minute budget on this tier,
+            // and its default ask (up to 2048) failed 12 long takes outright. The fix is as long
+            // as the text: measured 0.2–0.26 tokens per character, Thai or mixed. A reply cut
+            // short reads as a big change, so the guard below keeps the original.
+            // Groq only: OpenAI's newer models refuse `max_tokens` by that name.
+            if endpoint.host == "api.groq.com" { openAIBody["max_tokens"] = text.count / 2 + 64 }
             body = openAIBody
         case .anthropic:
             req.setValue(key, forHTTPHeaderField: "x-api-key")

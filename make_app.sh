@@ -47,7 +47,11 @@ if [ -n "$DEV_ID" ]; then
     # --deep เพราะ framework มี nested executables (Autoupdate, Updater.app, XPC services)
     # ที่ต้อง sign + hardened runtime + secure timestamp ทุกตัว ไม่งั้น notarization reject
     echo "✍️  Code signing ด้วย Developer ID: $DEV_ID"
-    codesign --force --options runtime --timestamp \
+    # Secure timestamp is for notarization only. With Apple Development it bought nothing,
+    # and once Apple's timestamp server took 418 s to answer, which failed the whole build.
+    TS="--timestamp"
+    case "$DEV_ID" in "Apple Development"*) TS="--timestamp=none" ;; esac
+    codesign --force --options runtime $TS \
         --entitlements Aloud.entitlements \
         --sign "$DEV_ID" "$APP_BUNDLE"
 else

@@ -169,7 +169,9 @@ class CloudTranscriptionService {
         let boundary = "Boundary-\(UUID().uuidString)"
         var req = URLRequest(url: endpoint)
         req.httpMethod = "POST"
-        req.timeoutInterval = 120
+        // Replies take 0.55 s at the median; one stalled for 25 s. A stall is better retried
+        // (a timeout counts as transient below) than waited out, with room for slow uploads.
+        req.timeoutInterval = max(10, seconds / 2)
 
         // Auth header + field names vary by style
         switch p.style {
