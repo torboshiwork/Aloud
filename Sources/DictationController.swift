@@ -158,6 +158,16 @@ class DictationController: ObservableObject {
     /// a press that was ignored meant the user talked into nothing. Results still land in the
     /// order they were spoken, whichever the server answers first.
     private func process(_ url: URL, target: pid_t?) {
+        // Off unless switched on by hand, for comparing settings on the user's own voice:
+        //   defaults write com.torboshi.aloud keepTakesForTesting -bool true
+        // Raw takes land in ~/.aloud/samples/ (0700). Delete the folder when done.
+        if UserDefaults.standard.bool(forKey: "keepTakesForTesting") {
+            let dir = URL(fileURLWithPath: KeyStore.dir + "/samples")
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                     attributes: [.posixPermissions: 0o700])
+            let name = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+            try? FileManager.default.copyItem(at: url, to: dir.appendingPathComponent(name + ".wav"))
+        }
         let ticket = queue.ticket()
         let lang = language
         let settle: (@escaping () -> Void) -> Void = { [weak self] deliver in

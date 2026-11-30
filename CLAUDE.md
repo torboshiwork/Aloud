@@ -26,6 +26,8 @@ Fork ของ [Gamezxz/WhisperApp](https://github.com/Gamezxz/WhisperApp) · re
 - **ไมค์:** เปิดค้าง 5 นาทีหลังพูดจบแล้วปล่อย (`warmIdleSeconds` ใน `AudioRecorder.swift`)
   cold start ของ AVAudioEngine วัดได้ 372ms ถ้าปล่อยทันทีคำแรกจะหาย
 - **เส้นเสียง** (`WaveformView.swift`): ไหลขวาไปซ้ายให้เห็นช่วงเงียบ ความสูงมาจากเสียงจริงเท่านั้น ห้ามใส่ค่าสุ่ม ไม่งั้นช่วงเงียบจะดูเหมือนมีเสียง
+- **เทียบการตั้งค่าด้วยเสียงจริง:** `defaults write com.torboshi.aloud keepTakesForTesting -bool true` แล้วไฟล์เสียงดิบทุกเทคจะไปอยู่ที่ `~/.aloud/samples/` ปิดด้วย `defaults delete` และลบโฟลเดอร์ทิ้งเมื่อเสร็จ
+  ผลเทียบ 2026-11-30 (8 ประโยค เสียงผู้ใช้): ตัดเสียงแบบ v2.3.2 กับแบบใหม่ได้ข้อความตรงกันทุกประโยค · large-v3 ผิด 7.9% ส่วน turbo ผิด 20%
 - **Logo:** `assets/Aloud.icns` สร้างจาก `assets/Codex Image Sep 10, 2026, 02_27_31 AM.png` ด้วย sips + iconutil
 
 ## อย่าเปลี่ยนถ้าไม่จำเป็น
