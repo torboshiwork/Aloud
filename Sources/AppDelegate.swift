@@ -46,12 +46,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
     private var retryItem: NSMenuItem!
     private var discardItem: NSMenuItem!
     private var recentItem: NSMenuItem!
+    private var againItem: NSMenuItem!
     private var loginItem: NSMenuItem!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         KeyStore.lockFolder()
         KeyStore.prewarm()
         FailedTakes.discardExpired()
+        _ = LastTake.exists              // deletes a take left over from more than an hour ago
         setupStatusItem()
         setupPanel()
         setupHotkey()
@@ -142,6 +144,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
         discardItem = NSMenuItem(title: "Discard Failed Recordings", action: #selector(discardFailed), keyEquivalent: "")
         discardItem.target = self
         menu.addItem(discardItem)
+        againItem = NSMenuItem(title: "Transcribe Last Recording Again", action: #selector(transcribeAgain), keyEquivalent: "")
+        againItem.target = self
+        menu.addItem(againItem)
         recentItem = NSMenuItem(title: "Recent Text", action: nil, keyEquivalent: "")
         recentItem.submenu = NSMenu()
         menu.addItem(recentItem)
@@ -225,6 +230,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
         retryItem.isHidden = failed == 0
         retryItem.title = failed == 1 ? "Retry Failed Recording" : "Retry \(failed) Failed Recordings"
         discardItem.isHidden = failed == 0
+        againItem.isHidden = !LastTake.exists
         recentItem.isHidden = controller.recent.isEmpty
         recentItem.submenu?.removeAllItems()
         for text in controller.recent {
@@ -246,6 +252,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
     @objc private func openAccessibility() { Paster.openAccessibilitySettings() }
     @objc private func retryFailed() { controller.retryFailedTakes() }
     @objc private func discardFailed() { FailedTakes.discardAll() }
+    @objc private func transcribeAgain() { controller.transcribeLastAgain() }
     @objc private func copyRecent(_ sender: NSMenuItem) {
         if let text = sender.representedObject as? String { Paster.copy(text) }
     }

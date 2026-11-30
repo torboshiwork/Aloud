@@ -157,7 +157,7 @@ class DictationController: ObservableObject {
     /// Takes may overlap: speaking again no longer waits for the last one to come back, because
     /// a press that was ignored meant the user talked into nothing. Results still land in the
     /// order they were spoken, whichever the server answers first.
-    private func process(_ url: URL, target: pid_t?) {
+    private func process(_ url: URL, target: pid_t?, usePrompt: Bool = true) {
         // Off unless switched on by hand, for comparing settings on the user's own voice:
         //   defaults write com.torboshi.aloud keepTakesForTesting -bool true
         // Raw takes land in ~/.aloud/samples/ (0700). Delete the folder when done.
@@ -193,7 +193,7 @@ class DictationController: ObservableObject {
                 settle { self.notify(.error(why), status: "⚠️ " + why) }
                 return
             }
-            try? FileManager.default.removeItem(at: url)
+            LastTake.keep(url)
             if self.useCorrection {
                 DispatchQueue.main.async {
                     self.status = "✨ AI correction…"
@@ -209,7 +209,7 @@ class DictationController: ObservableObject {
 
         if useCloudSTT {
             status = "☁️ Transcribing…"
-            cloud.transcribe(fileURL: url, language: lang, completion: afterSTT)
+            cloud.transcribe(fileURL: url, language: lang, usePrompt: usePrompt, completion: afterSTT)
         } else if whisper.isAvailable {
             status = "📝 Transcribing…"
             whisper.language = lang
@@ -245,6 +245,15 @@ class DictationController: ObservableObject {
         if !recorder.isRecording { stage = .transcribing }
         // No target: the user asked for this now, so the text belongs wherever they are now.
         urls.forEach { process($0, target: nil) }
+    }
+
+    /// For a take that came back wrong: the same audio again, without the vocabulary prompt,
+    /// pasted wherever the user is now.
+    func transcribeLastAgain() {
+        guard let url = LastTake.take() else { return }
+        DebugLog.log("🔁 last take again, without prompt")
+        if !recorder.isRecording { stage = .transcribing }
+        process(url, target: nil, usePrompt: false)
     }
 
     /// Sound/event tags the STT inserts — (เสียงลม) [applause] *laughs*.
@@ -377,6 +386,35 @@ enum FailedTakes {
                 try? FileManager.default.removeItem(at: file)
             }
         }
+    }
+}
+
+/// The newest transcribed take, kept for an hour so a long one that came back wrong can be
+/// sent again instead of spoken again. Same 0600 file rules as `FailedTakes`.
+/// ponytail: one take; keep more if people speak again before noticing the last one was wrong.
+enum LastTake {
+    private static let maxAge: TimeInterval = 60 * 60
+    private static var file: URL { URL(fileURLWithPath: KeyStore.dir + "/last-take.wav") }
+
+    static func keep(_ url: URL) {
+        let fm = FileManager.default
+        try? fm.removeItem(at: file)
+        guard (try? fm.moveItem(at: url, to: file)) != nil else { try? fm.removeItem(at: url); return }
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    }
+
+    /// False once expired, and an expired take is deleted on the way.
+    static var exists: Bool {
+        let date = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        guard let date = date else { return false }
+        if Date().timeIntervalSince(date) > maxAge { try? FileManager.default.removeItem(at: file); return false }
+        return true
+    }
+
+    static func take() -> URL? {
+        guard exists else { return nil }
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("whisper_\(UUID().uuidString).wav")
+        return (try? FileManager.default.moveItem(at: file, to: temp)) != nil ? temp : nil
     }
 }
 

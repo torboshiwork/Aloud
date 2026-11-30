@@ -85,6 +85,19 @@ class CloudTranscriptionService {
         return letters.filter { !$0.isASCII }.count * 2 > letters.count ? 3.5 : 2.4
     }
 
+    /// A prompt that happens to match what was said can make Whisper skip that stretch as
+    /// already written. Real takes in the log run 6.7 chars per second at the 5th percentile;
+    /// the measured skip came in at 3.2, so under 4 asks again without it. A long take can lose
+    /// a stretch and still average above 4, so it gets a higher bar.
+    /// A long take also came back as one segment in 17 of 52 cases, at rates down to 0.2 and
+    /// mostly under the 11.4 a normal long take reaches; every retry without the prompt came
+    /// back in several segments at a normal rate.
+    /// ponytail: 6 and 10 are estimates; tune them from the 📏 and 🧩 lines in debug.log.
+    static func looksCut(rate: Double, voicedSeconds: Double, segments: Int) -> Bool {
+        guard voicedSeconds >= 10 else { return rate < 4 }
+        return rate < 6 || (segments == 1 && rate < 10)
+    }
+
     /// verbose_json carries per-segment confidence; keep only segments that read as speech.
     /// Whisper's own no-speech rule is no_speech_prob > 0.6 and avg_logprob < -1.
     /// Plain `{ "text": ... }` (ElevenLabs, or a server without segments) passes through.
@@ -127,7 +140,10 @@ class CloudTranscriptionService {
 
     /// Completes with the text, or nil and why. The reason travels with the result because
     /// takes can now overlap, so a shared "last failure" could belong to a different take.
-    func transcribe(fileURL: URL, language: String, completion: @escaping (String?, String?) -> Void) {
+    /// `usePrompt: false` is for transcribing a take again: if the prompt misled the first pass,
+    /// the same request would mislead it the same way.
+    func transcribe(fileURL: URL, language: String, usePrompt: Bool = true,
+                    completion: @escaping (String?, String?) -> Void) {
         let audio: SpeechAudio.Prepared
         switch SpeechAudio.prepare(fileURL) {
         case .speech(let prepared): audio = prepared
@@ -138,7 +154,7 @@ class CloudTranscriptionService {
             DebugLog.log("🔇 too quiet — not uploaded")
             completion(nil, Self.tooQuiet); return
         }
-        send(audio: audio, language: language, usePrompt: true, retriesLeft: 2) { [weak self] text, failure in
+        send(audio: audio, language: language, usePrompt: usePrompt, retriesLeft: 2) { [weak self] text, failure in
             if let text = text { self?.remember(text) }
             completion(text, failure)
         }
@@ -257,16 +273,13 @@ class CloudTranscriptionService {
             guard let text = Self.keptText(json) else {
                 completion(nil, "no text field in response"); return
             }
-            // A prompt that happens to match what was said can make Whisper skip that stretch
-            // as already written. Real takes in the log run 6.7 chars per second at the 5th
-            // percentile; the measured skip came in at 3.2. Under 4, ask again without it.
-            // A long take can lose a stretch and still average above 4, so it gets a higher bar.
-            // ponytail: 6 is an estimate; tune it from the 📏 lines in debug.log.
             let rate = Double(text.filter { !$0.isWhitespace }.count) / max(audio.voicedSeconds, 0.5)
-            let minRate = audio.voicedSeconds >= 10 ? 6.0 : 4.0
+            let segments = (json["segments"] as? [Any])?.count ?? 0
             DebugLog.log(String(format: "📏 %.1f chars/s over %.1fs voiced", rate, audio.voicedSeconds))
             let echoed = usePrompt && Self.echoesPrompt(text)
-            if usePrompt, p.style == .openAI, echoed || rate < minRate, let self = self {
+            if usePrompt, p.style == .openAI,
+               echoed || Self.looksCut(rate: rate, voicedSeconds: audio.voicedSeconds, segments: segments),
+               let self = self {
                 DebugLog.log(echoed ? "↻ prompt echoed into the transcript — retrying without prompt"
                                     : String(format: "↻ %.1f chars/s looks like skipped audio — retrying without prompt", rate))
                 self.send(audio: audio, language: language, usePrompt: false, retriesLeft: 0) { plain, failure in
@@ -292,6 +305,11 @@ extension CloudTranscriptionService {
         }
         func kept(_ segments: [[String: Any]]) -> String? { keptText(["segments": segments]) }
 
+        precondition(looksCut(rate: 3, voicedSeconds: 5, segments: 2), "short skip missed")
+        precondition(!looksCut(rate: 7, voicedSeconds: 5, segments: 1), "a short take is one segment anyway")
+        precondition(looksCut(rate: 6.9, voicedSeconds: 22, segments: 1), "long take cut to one segment missed")
+        precondition(!looksCut(rate: 11, voicedSeconds: 22, segments: 4), "normal long take retried")
+        precondition(!looksCut(rate: 12, voicedSeconds: 22, segments: 1), "a full one-segment answer retried")
         // The bug: clean Thai speech at Groq's measured 2.46 lost a whole window.
         precondition(kept([seg("เรื่องต่อมาคือหน้าร้าน", ratio: 2.46)]) == "เรื่องต่อมาคือหน้าร้าน", "Thai speech dropped")
         // English words inside a Thai take share its window's ratio and must survive with it.
